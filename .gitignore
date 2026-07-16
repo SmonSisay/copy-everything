@@ -1,0 +1,34 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go build artifacts
+copy-everything
+copy-everything.exe
+
+# Test binary
+*.test
+
+# Coverage
+*.out
+*.prof
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Checkpoint (runtime artifact)
+.copy_checkpoint.json
+
+# Logs (runtime artifact)
+copy-log-*.log
