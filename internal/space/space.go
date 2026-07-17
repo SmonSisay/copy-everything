@@ -1,62 +1,14 @@
+//go:build windows
+
 package space
 
-import (
-	"copy-everything/internal/models"
-	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
-)
-
-func Check(src, dst string) (*models.SpaceInfo, error) {
-	info := &models.SpaceInfo{}
-
-	err := filepath.Walk(src, func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if fi.IsDir() {
-			info.SourceDirs++
-			return nil
-		}
-		info.SourceFiles++
-		info.SourceSize += fi.Size()
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan source: %w", err)
-	}
-
-	free, err := getFreeSpace(dst)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check destination space: %w", err)
-	}
-	info.FreeSpace = free
-	info.Sufficient = free >= info.SourceSize
-
-	return info, nil
-}
+import "fmt"
 
 func GetFreeSpace(path string) (int64, error) {
-	return getFreeSpace(path)
-}
-
-func getFreeSpace(path string) (int64, error) {
-	if runtime.GOOS == "windows" {
-		return getFreeSpaceWindows(path)
-	}
-	return getFreeSpaceUnix(path)
-}
-
-func getFreeSpaceWindows(path string) (int64, error) {
-	return getFreeSpaceUnix(path)
-}
-
-func getFreeSpaceUnix(path string) (int64, error) {
 	var stat syscallStatfs
 	err := statfs(path, &stat)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("failed to check destination space: %w", err)
 	}
 	return int64(stat.Bavail) * int64(stat.Bsize), nil
 }
