@@ -17,37 +17,68 @@ var (
 )
 
 type Progress struct {
-	mu          sync.Mutex
-	totalFiles  int
-	totalSize   int64
-	copiedFiles int
-	copiedSize  int64
-	startTime   time.Time
-	lastUpdate  time.Time
-	speed       float64
+	mu             sync.Mutex
+	totalFiles     int
+	totalSize      int64
+	copiedFiles    int
+	copiedSize     int64
+	startTime      time.Time
+	lastSampleTime time.Time
+	lastSampleSize int64
+	emaSpeed       float64
+	phase          string
+	barWidth       int
+	sampleCount    int
 }
 
 func New(totalFiles int, totalSize int64) *Progress {
+	now := time.Now()
 	return &Progress{
-		totalFiles: totalFiles,
-		totalSize:  totalSize,
-		startTime:  time.Now(),
+		totalFiles:     totalFiles,
+		totalSize:      totalSize,
+		startTime:      now,
+		lastSampleTime: now,
+		barWidth:       35,
 	}
 }
 
-func (p *Progress) Update(copiedFiles int, copiedSize int64) {
+func (p *Progress) Update(copiedFiles int, copiedSize int64, phase string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.copiedFiles = copiedFiles
 	p.copiedSize = copiedSize
+	p.phase = phase
 
 	now := time.Now()
-	elapsed := now.Sub(p.startTime).Seconds()
-	if elapsed > 0 {
-		p.speed = float64(copiedSize) / elapsed
+	elapsed := now.Sub(p.lastSampleTime).Seconds()
+
+	if elapsed >= 0.25 {
+		bytesDelta := copiedSize - p.lastSampleSize
+		instantSpeed := float64(bytesDelta) / elapsed
+
+		p.sampleCount++
+		if p.emaSpeed == 0 {
+			p.emaSpeed = instantSpeed
+		} else {
+			alpha := 0.6
+			if p.sampleCount < 5 {
+				alpha = 0.8
+			}
+			p.emaSpeed = alpha*instantSpeed + (1-alpha)*p.emaSpeed
+		}
+
+		p.lastSampleTime = now
+		p.lastSampleSize = copiedSize
 	}
-	p.lastUpdate = now
+}
+
+func (p *Progress) etaSeconds() float64 {
+	if p.emaSpeed <= 0 || p.copiedSize >= p.totalSize {
+		return 0
+	}
+	remaining := float64(p.totalSize - p.copiedSize)
+	return remaining / p.emaSpeed
 }
 
 func (p *Progress) Render() {
@@ -59,14 +90,13 @@ func (p *Progress) Render() {
 	}
 
 	percent := float64(p.copiedFiles) / float64(p.totalFiles) * 100
-	barWidth := 30
-	filled := int(percent / 100 * float64(barWidth))
-	if filled > barWidth {
-		filled = barWidth
+	filled := int(percent / 100 * float64(p.barWidth))
+	if filled > p.barWidth {
+		filled = p.barWidth
 	}
 
 	bar := ""
-	for i := 0; i < barWidth; i++ {
+	for i := 0; i < p.barWidth; i++ {
 		if i < filled {
 			bar += "█"
 		} else {
@@ -75,18 +105,28 @@ func (p *Progress) Render() {
 	}
 
 	eta := "?"
-	if p.speed > 0 {
-		remaining := float64(p.totalSize-p.copiedSize) / p.speed
+	remaining := p.etaSeconds()
+	if p.copiedSize >= p.totalSize && p.copiedFiles >= p.totalFiles {
+		eta = "0s"
+	} else if remaining > 0 {
 		eta = formatDuration(time.Duration(remaining) * time.Second)
 	}
 
-	srcFmt := formatBytes(p.copiedSize)
-	dstFmt := formatBytes(p.totalSize)
+	phaseLabel := "COPY"
+	if p.phase == "scan" {
+		phaseLabel = "SCAN"
+	} else if p.phase == "verify" {
+		phaseLabel = "VERIFY"
+	}
 
-	line := fmt.Sprintf("\r  %s %s%% (%d/%d) | %s/%s | ETA: %s  ",
-		green(bar), fmt.Sprintf("%.0f", percent),
+	speed := formatSpeed(p.emaSpeed)
+
+	line := fmt.Sprintf("\r  [%s] %s%% (%d/%d) | %s/%s | %s | %s | ETA: %s  ",
+		bar,
+		fmt.Sprintf("%.0f", percent),
 		p.copiedFiles, p.totalFiles,
-		srcFmt, dstFmt, eta)
+		FormatSize(p.copiedSize), FormatSize(p.totalSize),
+		phaseLabel, speed, eta)
 
 	fmt.Print(line)
 }
@@ -95,22 +135,21 @@ func (p *Progress) Finish() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	barWidth := 30
 	bar := ""
-	for i := 0; i < barWidth; i++ {
+	for i := 0; i < p.barWidth; i++ {
 		bar += "█"
 	}
 
-	srcFmt := formatBytes(p.totalSize)
-	dstFmt := formatBytes(p.totalSize)
-
-	fmt.Printf("\r  %s 100%% (%d/%d) | %s/%s | Done!          \n",
-		green(bar),
+	fmt.Printf("\r  [%s] 100%% (%d/%d) | %s/%s | Done!                    \n",
+		bar,
 		p.totalFiles, p.totalFiles,
-		srcFmt, dstFmt)
+		FormatSize(p.totalSize), FormatSize(p.totalSize))
 }
 
 func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
 	if d < time.Minute {
 		return fmt.Sprintf("%ds", int(d.Seconds()))
 	}
@@ -120,13 +159,24 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh %dm", int(d.Hours()), int(d.Minutes())%60)
 }
 
-func formatBytes(bytes int64) string {
+func formatSpeed(bytesPerSec float64) string {
+	if bytesPerSec <= 0 {
+		return "? MB/s"
+	}
+	mbPerSec := bytesPerSec / (1024 * 1024)
+	if mbPerSec >= 1 {
+		return fmt.Sprintf("%.1f MB/s", mbPerSec)
+	}
+	kbPerSec := bytesPerSec / 1024
+	return fmt.Sprintf("%.0f KB/s", kbPerSec)
+}
+
+func FormatSize(bytes int64) string {
 	const (
 		KB = 1024
 		MB = KB * 1024
 		GB = MB * 1024
 	)
-
 	switch {
 	case bytes >= GB:
 		return fmt.Sprintf("%.1f GB", float64(bytes)/float64(GB))
@@ -136,6 +186,89 @@ func formatBytes(bytes int64) string {
 		return fmt.Sprintf("%.1f KB", float64(bytes)/float64(KB))
 	default:
 		return fmt.Sprintf("%d B", bytes)
+	}
+}
+
+func EstimateTime(size int64, fileCount int, freeSpace int64) string {
+	if size == 0 || fileCount == 0 {
+		return "<1s"
+	}
+
+	avgFileSize := float64(size) / float64(fileCount)
+
+	var copySpeedMBs float64
+	var hashSpeedMBs float64
+	var perFileOverheadMs float64
+
+	switch {
+	case avgFileSize < 1024:
+		perFileOverheadMs = 30.0
+		copySpeedMBs = 25.0
+		hashSpeedMBs = 20.0
+	case avgFileSize < 64*1024:
+		perFileOverheadMs = 25.0
+		copySpeedMBs = 40.0
+		hashSpeedMBs = 35.0
+	case avgFileSize < 1024*1024:
+		perFileOverheadMs = 15.0
+		copySpeedMBs = 80.0
+		hashSpeedMBs = 70.0
+	case avgFileSize < 10*1024*1024:
+		perFileOverheadMs = 10.0
+		copySpeedMBs = 130.0
+		hashSpeedMBs = 100.0
+	case avgFileSize < 100*1024*1024:
+		perFileOverheadMs = 5.0
+		copySpeedMBs = 200.0
+		hashSpeedMBs = 120.0
+	default:
+		perFileOverheadMs = 2.0
+		copySpeedMBs = 250.0
+		hashSpeedMBs = 150.0
+	}
+
+	diskMult := float64(diskSpeedScore(freeSpace)) / 100.0
+	copySpeedMBs *= diskMult
+	hashSpeedMBs *= diskMult
+
+	perFileOverheadSec := perFileOverheadMs / 1000.0
+	copyBps := copySpeedMBs * 1024 * 1024
+	hashBps := hashSpeedMBs * 1024 * 1024
+
+	copyTime := float64(size)/copyBps + float64(fileCount)*perFileOverheadSec/32.0
+	verifyTime := float64(size)/hashBps + float64(fileCount)*perFileOverheadSec/16.0
+
+	totalSeconds := copyTime + verifyTime
+	if totalSeconds < 1 {
+		totalSeconds = 1
+	}
+
+	d := time.Duration(totalSeconds * float64(time.Second))
+	if d < time.Minute {
+		return fmt.Sprintf("~%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("~%dm %ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("~%dh %dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+func diskSpeedScore(freeBytes int64) int {
+	const (
+		GB = 1024 * 1024 * 1024
+		TB = GB * 1024
+	)
+	switch {
+	case freeBytes > 500*GB:
+		return 115
+	case freeBytes > 100*GB:
+		return 100
+	case freeBytes > 50*GB:
+		return 85
+	case freeBytes > 10*GB:
+		return 65
+	default:
+		return 45
 	}
 }
 
@@ -150,11 +283,6 @@ func PrintWelcome() {
 ╚══════════════════════════════════════════════╝`
 	fmt.Println(green(banner))
 	fmt.Println()
-}
-
-func PrintPrompt(msg string) string {
-	fmt.Print(cyan("? ") + msg + " ")
-	return ""
 }
 
 func PrintSuccess(msg string) {
@@ -175,10 +303,6 @@ func PrintError(msg string) {
 
 func PrintBold(msg string) {
 	fmt.Println(bold(msg))
-}
-
-func PrintNewline() {
-	fmt.Println()
 }
 
 func Cyan(s string) string {

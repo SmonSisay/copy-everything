@@ -33,11 +33,27 @@ func waitForExit() {
 	scanner.Scan()
 }
 
+func printKasperskyWarning() {
+	warning := `
+  ╔══════════════════════════════════════════════════════════════╗
+  ║  ⚠  IMPORTANT: Disable / Stop Kaspersky Antivirus  ⚠       ║
+  ║                                                              ║
+  ║  Kaspersky may interfere with file copying operations,       ║
+  ║  causing slow performance, locked files, or failed copies.   ║
+  ║                                                              ║
+  ║  Please temporarily disable Kaspersky protection before      ║
+  ║  proceeding, and re-enable it after the copy is complete.    ║
+  ╚══════════════════════════════════════════════════════════════╝`
+	fmt.Println(progress.Yellow(warning))
+	fmt.Println()
+}
+
 func main() {
 	progress.PrintWelcome()
+	printKasperskyWarning()
 
-	fmt.Println(progress.Cyan("  This tool will copy everything from your source"))
-	fmt.Println(progress.Cyan("  to your destination with smart progress tracking."))
+	fmt.Println(progress.Cyan("  This tool copies everything from your source"))
+	fmt.Println(progress.Cyan("  to your destination with checksum verification."))
 	fmt.Println()
 
 	tips := drives.FormatTips()
@@ -82,21 +98,19 @@ func main() {
 
 	fmt.Println()
 
-	resumeMode := false
-	var cpData *copier.Checkpoint
-	if copier.CheckpointExists(dst) {
-		progress.PrintWarning("Previous incomplete copy found!")
-		cp, err := copier.LoadCheckpoint(dst)
-		if err == nil && cp.Source == src {
-			progress.PrintInfo(fmt.Sprintf("Resume from: %d/%d files copied", cp.CopiedFiles, cp.TotalFiles))
-			fmt.Print(progress.Cyan("  ? ") + "Resume previous copy? (Y/n): ")
-			answer := readInput()
-			if answer == "" || strings.ToLower(answer) == "y" || strings.ToLower(answer) == "yes" {
-				resumeMode = true
-				cpData = cp
-			}
-		}
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		progress.PrintError(fmt.Sprintf("Failed to create destination: %s", err.Error()))
+		waitForExit()
+		return
 	}
+
+	log, err := logger.New(dst)
+	if err != nil {
+		progress.PrintError(fmt.Sprintf("Failed to create log: %s", err.Error()))
+		waitForExit()
+		return
+	}
+	defer log.Close()
 
 	fmt.Println()
 	progress.PrintBold("  Got everything I need!")
@@ -105,26 +119,19 @@ func main() {
 	fmt.Println(progress.Cyan("  Destination: ") + dst)
 	fmt.Println()
 
-	progress.PrintInfo("Scanning source files and checking disk space...")
-
-	if err := os.MkdirAll(dst, 0755); err != nil {
-		progress.PrintError(fmt.Sprintf("Failed to create destination: %s", err.Error()))
-		waitForExit()
-		return
-	}
-
-	c := copier.New(src, dst, true, nil)
-
-	spaceInfo, err := c.Scan()
-	if err != nil {
-		progress.PrintError(fmt.Sprintf("Failed to scan source: %s", err.Error()))
-		waitForExit()
-		return
-	}
+	progress.PrintInfo("Checking disk space...")
 
 	freeSpace, err := space.GetFreeSpace(dst)
 	if err != nil {
 		progress.PrintError(fmt.Sprintf("Failed to check destination space: %s", err.Error()))
+		waitForExit()
+		return
+	}
+
+	tempCopier := copier.New(src, dst, true, log)
+	spaceInfo, err := tempCopier.Scan()
+	if err != nil {
+		progress.PrintError(fmt.Sprintf("Failed to scan source: %s", err.Error()))
 		waitForExit()
 		return
 	}
@@ -138,81 +145,65 @@ func main() {
 
 	if !spaceInfo.Sufficient {
 		progress.PrintError(fmt.Sprintf("Insufficient space! Need %s but only %s available.",
-			space.FormatSize(spaceInfo.SourceSize), space.FormatSize(spaceInfo.FreeSpace)))
+			space.FormatSize(spaceInfo.SourceSize), space.FormatSize(freeSpace)))
 		waitForExit()
 		return
 	}
 	progress.PrintSuccess("Space check passed!")
 	fmt.Println()
 
-	estTime := estimateTime(spaceInfo.SourceSize)
-	progress.PrintInfo(fmt.Sprintf("Estimated time: ~%s", estTime))
+	estTime := progress.EstimateTime(spaceInfo.SourceSize, spaceInfo.SourceFiles, freeSpace)
+	progress.PrintInfo(fmt.Sprintf("Estimated time: %s", estTime))
 	fmt.Println()
 
 	confirmEnter()
 
-	log, err := logger.New(dst)
-	if err != nil {
-		progress.PrintError(fmt.Sprintf("Failed to create log: %s", err.Error()))
-		waitForExit()
-		return
-	}
-	defer log.Close()
-
-	log.LogSpaceCheck(spaceInfo.SourceSize, spaceInfo.FreeSpace, spaceInfo.Sufficient)
-
-	c = copier.New(src, dst, true, log)
-	c.Scan()
-
-	var resumeCopied int
-	var resumeSize int64
-	if resumeMode && cpData != nil {
-		resumeCopied = cpData.CopiedFiles
-		resumeSize = cpData.CopiedSize
-		log.LogResume(resumeCopied)
-		progress.PrintInfo(fmt.Sprintf("Resuming from file %d/%d...", resumeCopied+1, spaceInfo.SourceFiles))
-		fmt.Println()
-	}
+	c := copier.New(src, dst, true, log)
 
 	prog := progress.New(spaceInfo.SourceFiles, spaceInfo.SourceSize)
-	c.OnProgress(func(copied int, size int64) {
-		prog.Update(copied, size)
+	c.OnProgress(func(copied int, size int64, phase string) {
+		prog.Update(copied, size, phase)
 		prog.Render()
 	})
 
-	state := c.Execute(resumeCopied, resumeSize)
+	report := c.Execute()
 
 	fmt.Println()
 	prog.Finish()
 
-	copier.RemoveCheckpoint(dst)
-
-	log.LogSummary(state.CopiedFiles, state.SkippedFiles, state.FailedFiles, state.CopiedSize)
+	log.LogSpaceCheck(spaceInfo.SourceSize, freeSpace, spaceInfo.Sufficient)
 
 	fmt.Println()
 	fmt.Println()
-	if state.FailedFiles > 0 {
-		progress.PrintWarning(fmt.Sprintf("Complete with warnings! %d files failed.", state.FailedFiles))
-	} else {
-		progress.PrintSuccess(fmt.Sprintf("Complete! %d files copied successfully.", state.CopiedFiles))
+
+	if report == nil {
+		progress.PrintError("Copy operation failed. Check the log for details.")
+		waitForExit()
+		return
 	}
-	progress.PrintInfo(fmt.Sprintf("Log saved to: %s", log.Path()))
+
+	switch report.Status {
+	case "PASSED":
+		progress.PrintSuccess(fmt.Sprintf("VERIFIED! All %d files copied and checksums match.", report.Verified))
+	case "FAILED":
+		progress.PrintWarning(fmt.Sprintf("VERIFICATION FAILED! %d files did not match checksums.", report.Failed))
+		for _, r := range report.Results {
+			if !r.Passed {
+				fmt.Println(progress.Red(fmt.Sprintf("    ✗ %s", r.RelPath)))
+			}
+		}
+	case "COMPLETED_WITH_MISSING":
+		progress.PrintWarning(fmt.Sprintf("Completed with %d missing files.", report.Missing))
+	}
+
+	fmt.Println()
+	progress.PrintInfo(fmt.Sprintf("Report:  %s", reportPath(dst)))
+	progress.PrintInfo(fmt.Sprintf("Log:     %s", log.Path()))
+	progress.PrintInfo(fmt.Sprintf("Duration: %s", report.Duration))
 
 	waitForExit()
 }
 
-func estimateTime(size int64) string {
-	speed := int64(50 * 1024 * 1024)
-	seconds := size / speed
-	if seconds < 1 {
-		seconds = 1
-	}
-	d := time.Duration(seconds) * time.Second
-	if d < time.Minute {
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	}
-	if d < time.Hour {
-		return fmt.Sprintf("%dm %ds", int(d.Minutes()), int(d.Seconds())%60)
-	}
-	return fmt.Sprintf("%dh %dm", int(d.Hours()), int(d.Minutes())%60)
+func reportPath(destDir string) string {
+	return filepath.Join(destDir, "copy-report-"+time.Now().Format("2006-01-02-150405")+".json")
 }

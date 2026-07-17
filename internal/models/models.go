@@ -3,16 +3,16 @@ package models
 import "time"
 
 type FileEntry struct {
-	SourcePath      string
-	DestPath        string
-	Size            int64
-	ModTime         time.Time
-	RelPath         string
-	Checksum        uint64
-	Copied          bool
-	Skipped         bool
-	Failed          bool
-	FailReason      string
+	SourcePath string
+	DestPath   string
+	Size       int64
+	ModTime    time.Time
+	RelPath    string
+	Hash       *uint64
+	Copied     bool
+	Skipped    bool
+	Failed     bool
+	FailReason string
 }
 
 type CopyState struct {
@@ -30,22 +30,12 @@ type CopyState struct {
 	Files        []FileEntry
 }
 
-type CopyResult struct {
-	Total      int
-	Copied     int
-	Skipped    int
-	Failed     int
-	TotalSize  int64
-	Duration   time.Duration
-	LogPath    string
-}
-
 type SpaceInfo struct {
-	SourceSize     int64
-	FreeSpace      int64
-	Sufficient     bool
-	SourceFiles    int
-	SourceDirs     int
+	SourceSize  int64
+	FreeSpace   int64
+	Sufficient  bool
+	SourceFiles int
+	SourceDirs  int
 }
 
 type DriveInfo struct {

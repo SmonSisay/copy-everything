@@ -37,6 +37,10 @@ func (l *Logger) LogCopy(relPath string, size int64) {
 	l.log("COPIED: %s (%d bytes)", relPath, size)
 }
 
+func (l *Logger) LogInfo(msg string) {
+	l.log("INFO: %s", msg)
+}
+
 func (l *Logger) LogSkip(relPath string, reason string) {
 	l.log("SKIPPED: %s (%s)", relPath, reason)
 }

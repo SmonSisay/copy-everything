@@ -3,13 +3,15 @@ package copier
 import (
 	"copy-everything/internal/hasher"
 	"copy-everything/internal/logger"
+	"copy-everything/internal/manifest"
 	"copy-everything/internal/models"
-	"encoding/json"
+	"copy-everything/internal/robocopy"
 	"fmt"
-	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -21,7 +23,7 @@ type Copier struct {
 	logger      *logger.Logger
 	mu          sync.Mutex
 	paused      bool
-	onProgress  func(copied int, size int64)
+	onProgress  func(copied int, size int64, phase string)
 	fileEntries []models.FileEntry
 }
 
@@ -40,29 +42,90 @@ func New(src, dst string, verify bool, log *logger.Logger) *Copier {
 	}
 }
 
-func (c *Copier) OnProgress(fn func(copied int, size int64)) {
+func (c *Copier) OnProgress(fn func(copied int, size int64, phase string)) {
 	c.onProgress = fn
 }
 
-func (c *Copier) Pause() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.paused = true
+func (c *Copier) State() *models.CopyState {
+	return c.state
 }
 
-func (c *Copier) Resume() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.paused = false
-}
+func (c *Copier) Execute() *manifest.ComplianceReport {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 
-func (c *Copier) IsPaused() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.paused
+	go func() {
+		<-sigChan
+		c.Pause()
+		fmt.Println()
+		os.Exit(1)
+	}()
+
+	fmt.Println()
+	c.log("Phase 1/2: Scanning source files...")
+
+	manifestData, err := c.scanPhase()
+	if err != nil {
+		c.log("SCAN FAILED: %s", err.Error())
+		c.state.CompletedAt = time.Now()
+		return nil
+	}
+
+	fmt.Println()
+	c.log("Phase 2/2: Copying files with robocopy (32 threads)...")
+
+	copyResult, err := c.copyPhase()
+	if err != nil {
+		c.log("COPY FAILED: %s", err.Error())
+		c.state.CompletedAt = time.Now()
+		return nil
+	}
+
+	fmt.Println()
+
+	var report *manifest.ComplianceReport
+	if c.verify {
+		c.log("Verifying checksums (source + destination in parallel)...")
+		report = c.verifyPhase(manifestData, copyResult)
+	} else {
+		report = &manifest.ComplianceReport{
+			Source:      c.src,
+			Destination: c.dst,
+			CreatedAt:   time.Now().Format(time.RFC3339),
+			TotalFiles:  manifestData.TotalFiles,
+			TotalBytes:  manifestData.TotalBytes,
+			Status:      "COPIED_NO_VERIFY",
+			Copied:      copyResult.FilesCopied,
+			Results:     make([]manifest.VerificationResult, 0),
+		}
+		_ = manifest.SaveReport(report, c.dst)
+	}
+
+	c.state.CompletedAt = time.Now()
+	totalDuration := c.state.CompletedAt.Sub(c.state.StartedAt)
+	if report != nil {
+		report.Duration = formatDuration(totalDuration)
+	}
+	return report
 }
 
 func (c *Copier) Scan() (*models.SpaceInfo, error) {
+	if len(c.fileEntries) > 0 {
+		info := &models.SpaceInfo{}
+		dirs := make(map[string]bool)
+		for _, e := range c.fileEntries {
+			info.SourceFiles++
+			info.SourceSize += e.Size
+			dir := filepath.Dir(e.RelPath)
+			if dir != "." {
+				dirs[dir] = true
+			}
+		}
+		info.SourceDirs = len(dirs)
+		return info, nil
+	}
+
 	info := &models.SpaceInfo{}
 
 	err := filepath.Walk(c.src, func(path string, fi os.FileInfo, err error) error {
@@ -89,7 +152,7 @@ func (c *Copier) Scan() (*models.SpaceInfo, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("walk source: %w", err)
 	}
 
 	c.state.TotalFiles = info.SourceFiles
@@ -97,191 +160,198 @@ func (c *Copier) Scan() (*models.SpaceInfo, error) {
 	return info, nil
 }
 
-func (c *Copier) GetEntries() []models.FileEntry {
-	return c.fileEntries
+func (c *Copier) scanPhase() (*manifest.Manifest, error) {
+	if len(c.fileEntries) == 0 {
+		if _, err := c.Scan(); err != nil {
+			return nil, err
+		}
+	}
+
+	manifestData := &manifest.Manifest{
+		Source:      c.src,
+		Destination: c.dst,
+		CreatedAt:   time.Now().Format(time.RFC3339),
+		TotalFiles:  c.state.TotalFiles,
+		TotalBytes:  c.state.TotalSize,
+		Files:       make([]manifest.ManifestFile, 0, c.state.TotalFiles),
+	}
+
+	c.log("Scan complete: %d files, %s total", c.state.TotalFiles, formatBytes(c.state.TotalSize))
+	return manifestData, nil
 }
 
-func (c *Copier) State() *models.CopyState {
-	return c.state
+func (c *Copier) copyPhase() (*robocopy.Result, error) {
+	result, err := robocopy.Execute(c.src, c.dst, 32)
+	if err != nil {
+		return nil, fmt.Errorf("robocopy execution: %w", err)
+	}
+
+	if !robocopy.IsSuccess(result.ExitCode) {
+		return nil, fmt.Errorf("robocopy failed: %s", robocopy.Description(result.ExitCode))
+	}
+
+	c.state.CopiedFiles = result.FilesCopied
+	c.log("Robocopy completed (exit code %d): %s", result.ExitCode, robocopy.Description(result.ExitCode))
+	return result, nil
 }
 
-func (c *Copier) Execute(resumeCopied int, resumeSize int64) *models.CopyState {
-	c.state.CopiedFiles = resumeCopied
-	c.state.CopiedSize = resumeSize
+func (c *Copier) verifyPhase(m *manifest.Manifest, copyResult *robocopy.Result) *manifest.ComplianceReport {
+	report := &manifest.ComplianceReport{
+		Source:      c.src,
+		Destination: c.dst,
+		CreatedAt:   time.Now().Format(time.RFC3339),
+		TotalFiles:  m.TotalFiles,
+		TotalBytes:  m.TotalBytes,
+		Copied:      copyResult.FilesCopied,
+		Results:     make([]manifest.VerificationResult, 0),
+	}
 
-	for i, entry := range c.fileEntries {
-		if i < resumeCopied {
-			continue
-		}
+	type fileResult struct {
+		relPath string
+		result  manifest.VerificationResult
+	}
 
-		for {
-			if !c.IsPaused() {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+	resultsCh := make(chan fileResult, 128)
+	doneCh := make(chan struct{})
 
-		if entry.Size == 0 {
-			c.ensureDir(entry.DestPath)
-			if err := copyFileZero(entry); err != nil {
-				c.state.FailedFiles++
-				entry.Failed = true
-				entry.FailReason = err.Error()
-				c.logger.LogFailed(entry.RelPath, err.Error())
+	var mu sync.Mutex
+	verifiedCount := 0
+	totalToVerify := len(c.fileEntries)
+
+	go func() {
+		for fr := range resultsCh {
+			mu.Lock()
+			report.Results = append(report.Results, fr.result)
+			if fr.result.Passed {
+				report.Verified++
 			} else {
-				entry.Copied = true
-				c.state.CopiedFiles++
-				c.state.CopiedSize += entry.Size
-				c.logger.LogCopy(entry.RelPath, entry.Size)
+				report.Failed++
 			}
-		} else {
-			c.ensureDir(entry.DestPath)
-
-			retries := 3
-			var copyErr error
-			for r := 0; r < retries; r++ {
-				copyErr = copyFile(entry)
-				if copyErr == nil {
-					break
-				}
-				time.Sleep(time.Duration(r+1) * 500 * time.Millisecond)
-			}
-
-			if copyErr != nil {
-				c.state.FailedFiles++
-				entry.Failed = true
-				entry.FailReason = copyErr.Error()
-				c.logger.LogFailed(entry.RelPath, copyErr.Error())
-			} else {
-				entry.Copied = true
-				c.state.CopiedFiles++
-				c.state.CopiedSize += entry.Size
-				c.logger.LogCopy(entry.RelPath, entry.Size)
-
-				if c.verify {
-					srcHash, err1 := hasher.HashFile(entry.SourcePath)
-					dstHash, err2 := hasher.HashFile(entry.DestPath)
-					ok := err1 == nil && err2 == nil && srcHash == dstHash
-					c.logger.LogVerify(entry.RelPath, ok)
-					if !ok {
-						entry.FailReason = "checksum mismatch"
-					}
-				}
+			verifiedCount++
+			mu.Unlock()
+			if c.onProgress != nil {
+				c.onProgress(verifiedCount, int64(totalToVerify), "verify")
 			}
 		}
+		close(doneCh)
+	}()
 
-		if c.onProgress != nil {
-			c.onProgress(c.state.CopiedFiles, c.state.CopiedSize)
-		}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+
+	for i := range c.fileEntries {
+		entry := &c.fileEntries[i]
+
+		wg.Add(1)
+		sem <- struct{}{}
+
+		go func(entry *models.FileEntry) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			srcHash, srcErr := hasher.HashFile(entry.SourcePath)
+			if srcErr != nil {
+				resultsCh <- fileResult{
+					relPath: entry.RelPath,
+					result: manifest.VerificationResult{
+						RelPath: entry.RelPath,
+						Passed:  false,
+						Action:  fmt.Sprintf("source_hash_error: %s", srcErr.Error()),
+					},
+				}
+				return
+			}
+
+			dstHash, dstErr := hasher.HashFile(entry.DestPath)
+			if dstErr != nil {
+				resultsCh <- fileResult{
+					relPath: entry.RelPath,
+					result: manifest.VerificationResult{
+						RelPath:      entry.RelPath,
+						ExpectedHash: srcHash,
+						ActualHash:   0,
+						Passed:       false,
+						Action:       fmt.Sprintf("dest_hash_error: %s", dstErr.Error()),
+					},
+				}
+				return
+			}
+
+			passed := srcHash == dstHash
+			action := ""
+			if !passed {
+				action = "REQUIRES_RECOPY"
+			}
+
+			entry.Hash = &srcHash
+
+			resultsCh <- fileResult{
+				relPath: entry.RelPath,
+				result: manifest.VerificationResult{
+					RelPath:      entry.RelPath,
+					ExpectedHash: srcHash,
+					ActualHash:   dstHash,
+					Passed:       passed,
+					Action:       action,
+				},
+			}
+
+			if c.logger != nil {
+				if passed {
+					c.logger.LogVerify(entry.RelPath, true)
+				} else {
+					c.logger.LogVerify(entry.RelPath, false)
+				}
+			}
+		}(entry)
 	}
 
-	c.state.CompletedAt = time.Now()
-	c.state.Files = c.fileEntries
-	return c.state
-}
+	wg.Wait()
+	close(resultsCh)
+	<-doneCh
 
-func copyFile(entry models.FileEntry) error {
-	src, err := os.Open(entry.SourcePath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-
-	dst, err := os.Create(entry.DestPath)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-
-	_, err = io.Copy(dst, src)
-	if err != nil {
-		return err
+	if report.Failed == 0 {
+		report.Status = "PASSED"
+	} else {
+		report.Status = "FAILED"
 	}
 
-	return dst.Sync()
+	_ = manifest.SaveReport(report, c.dst)
+
+	return report
 }
 
-func copyFileZero(entry models.FileEntry) error {
-	f, err := os.Create(entry.DestPath)
-	if err != nil {
-		return err
+func (c *Copier) Pause() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paused = true
+}
+
+func (c *Copier) Resume() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paused = false
+}
+
+func (c *Copier) IsPaused() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.paused
+}
+
+func (c *Copier) log(format string, args ...interface{}) {
+	msg := fmt.Sprintf(format, args...)
+	if c.logger != nil {
+		c.logger.LogInfo(msg)
 	}
-	return f.Close()
 }
 
-func (c *Copier) ensureDir(path string) {
-	dir := filepath.Dir(path)
-	os.MkdirAll(dir, 0755)
-}
-
-type Checkpoint struct {
-	Source       string          `json:"source"`
-	Destination  string          `json:"destination"`
-	CopiedFiles  int             `json:"copied_files"`
-	CopiedSize   int64           `json:"copied_size"`
-	TotalFiles   int             `json:"total_files"`
-	TotalSize    int64           `json:"total_size"`
-	VerifyHash   bool            `json:"verify_hash"`
-	SavedAt      time.Time       `json:"saved_at"`
-	Entries      []models.FileEntry `json:"entries"`
-}
-
-const checkpointFile = ".copy_checkpoint.json"
-
-func SaveCheckpoint(state *models.CopyState, entries []models.FileEntry) error {
-	cp := Checkpoint{
-		Source:      state.Source,
-		Destination: state.Destination,
-		CopiedFiles: state.CopiedFiles,
-		CopiedSize:  state.CopiedSize,
-		TotalFiles:  state.TotalFiles,
-		TotalSize:   state.TotalSize,
-		VerifyHash:  state.VerifyHash,
-		SavedAt:     time.Now(),
-		Entries:      entries,
-	}
-
-	data, err := json.MarshalIndent(cp, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	path := filepath.Join(state.Destination, checkpointFile)
-	return os.WriteFile(path, data, 0644)
-}
-
-func LoadCheckpoint(dst string) (*Checkpoint, error) {
-	path := filepath.Join(dst, checkpointFile)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	var cp Checkpoint
-	if err := json.Unmarshal(data, &cp); err != nil {
-		return nil, err
-	}
-	return &cp, nil
-}
-
-func RemoveCheckpoint(dst string) error {
-	path := filepath.Join(dst, checkpointFile)
-	return os.Remove(path)
-}
-
-func CheckpointExists(dst string) bool {
-	path := filepath.Join(dst, checkpointFile)
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-func FormatBytes(bytes int64) string {
+func formatBytes(bytes int64) string {
 	const (
 		KB = 1024
 		MB = KB * 1024
 		GB = MB * 1024
 	)
-
 	switch {
 	case bytes >= GB:
 		return fmt.Sprintf("%.1f GB", float64(bytes)/float64(GB))
@@ -292,4 +362,14 @@ func FormatBytes(bytes int64) string {
 	default:
 		return fmt.Sprintf("%d B", bytes)
 	}
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm %ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%dh %dm", int(d.Hours()), int(d.Minutes())%60)
 }
